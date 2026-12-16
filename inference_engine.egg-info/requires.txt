@@ -1,0 +1,12 @@
+torch
+safetensors
+tokenizers
+jinja2
+numpy
+
+[dev]
+pytest
+transformers
+sentence-transformers
+psutil
+huggingface_hub

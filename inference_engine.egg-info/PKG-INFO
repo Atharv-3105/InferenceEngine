@@ -1,0 +1,15 @@
+Metadata-Version: 2.4
+Name: inference_engine
+Version: 0.1.0
+Requires-Python: >=3.11
+Requires-Dist: torch
+Requires-Dist: safetensors
+Requires-Dist: tokenizers
+Requires-Dist: jinja2
+Requires-Dist: numpy
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: transformers; extra == "dev"
+Requires-Dist: sentence-transformers; extra == "dev"
+Requires-Dist: psutil; extra == "dev"
+Requires-Dist: huggingface_hub; extra == "dev"
