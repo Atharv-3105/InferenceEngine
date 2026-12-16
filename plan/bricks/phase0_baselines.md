@@ -132,8 +132,13 @@ pip install -e ".[dev]"
 ```
 
 ```powershell
-pip freeze > requirements.lock
+"--extra-index-url https://download.pytorch.org/whl/cpu" | Out-File -Encoding ascii requirements.lock
+pip freeze --exclude-editable | Out-File -Encoding ascii -Append requirements.lock
 ```
+
+Two details here are easy to get wrong:
+- **Don't use `pip freeze > requirements.lock` in Windows PowerShell.** There, `>` writes UTF-16. Git then treats the file as binary, so `git diff` shows nothing useful. `Out-File -Encoding ascii` writes plain text.
+- **`--exclude-editable`** leaves out the `-e c:\...\inferenceengine` line. That line is an absolute path to your own machine, and it breaks the lock everywhere else. The first line is there because the lock pins `torch==X+cpu`, which exists only on PyTorch's CPU index. Without it, `pip install -r requirements.lock` can't find torch.
 
 You have Python 3.14 installed. If any package has no wheel for it yet, delete `.venv` and recreate it with Python 3.12.
 
