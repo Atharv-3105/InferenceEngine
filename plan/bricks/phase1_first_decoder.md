@@ -298,7 +298,7 @@ The model (Brick 1.6) **pops** tensors out of this dict as it builds itself, and
 python bench/inspect_safetensors.py models/qwen3-0.6b/model.safetensors
 ```
 
-The total should be **596,049,920**, the number you computed in Brick 1.1. Or it'll be **751,632,384** if the file also stores `lm_head.weight`: some tied checkpoints save a duplicate copy of the embedding under that name. Which is it? If a duplicate is stored, prove it's identical:
+The model has **596,049,920** parameters (Brick 1.1), but expect the file to total **751,632,384**. Your f16 GGUF in Phase 0 was 155.6M weights bigger than the model, which means this checkpoint also stores `lm_head.weight`, a duplicate of the tied embedding table. Confirm `lm_head.weight stored: True` in the output, then prove the copy is identical:
 
 ```powershell
 python -c "from safetensors import safe_open; import torch; f=safe_open('models/qwen3-0.6b/model.safetensors','pt'); print(torch.equal(f.get_tensor('lm_head.weight'), f.get_tensor('model.embed_tokens.weight')))"
@@ -1136,6 +1136,8 @@ Three checks, from the cheapest failure to the strongest guarantee:
 
 **Why an end-to-end test and not unit tests per layer:** an error in any layer shows up in the final logits. When it fails, *then* you bisect: compare hidden states after layer 0, 1, 2… against HF using `output_hidden_states=True`. That's a debugging step, not a permanent test.
 
+**Fitting in your RAM.** Two fp32 copies of Qwen3-0.6B plus activations need about 6 GB, and your laptop had only 2.7–6 GB free during Phase 0. So the test runs HF **first**, records everything the tests need (greedy tokens for each conversation, one set of all-position logits), **frees the HF model**, and only then loads ours. Peak memory is one model instead of two. The fixture order is enforced by making `our_model` depend on `reference`.
+
 ### Code: `tests/test_parity_qwen3.py`
 
 ```python
@@ -1144,6 +1146,7 @@ Three checks, from the cheapest failure to the strongest guarantee:
 Run from the repo root:   pytest tests/test_parity_qwen3.py -v
 Model location override:  $env:OMNISERVE_QWEN3_DIR = "path\\to\\model"
 """
+import gc
 import os
 from pathlib import Path
 
@@ -1171,25 +1174,65 @@ CONVERSATIONS = [
     [{"role": "user", "content": "Write a haiku about CPU caches."}],
 ]
 NEW_TOKENS = 128
+LOGITS_SUFFIX = "The sky looks blue because"
 
 
-@pytest.fixture(scope="module")   # load each model once for the whole file (~2.4 GB each)
-def ours():
-    return load_qwen3(MODEL_DIR), TextTokenizer(MODEL_DIR)
+def prompt_ids(tok: TextTokenizer, messages: list[dict]) -> list[int]:
+    # Thinking off keeps answers short; parity is about the forward pass, not the mode.
+    return tok.encode(tok.apply_chat_template(messages, enable_thinking=False))
 
 
 @pytest.fixture(scope="module")
-def reference():
+def our_tok():
+    return TextTokenizer(MODEL_DIR)
+
+
+@pytest.fixture(scope="module")
+def hf_tok():
+    return transformers.AutoTokenizer.from_pretrained(MODEL_DIR)
+
+
+@pytest.fixture(scope="module")
+def reference(our_tok):
+    """Run the HF model ONCE for everything the tests need, then free it, so the two
+    fp32 models (~2.4 GB each) are never in memory at the same time.
+    The inputs come from OUR tokenizer; the template test separately proves our
+    tokenizer matches HF's, so the inputs are the same either way."""
     model = transformers.AutoModelForCausalLM.from_pretrained(MODEL_DIR, dtype=torch.float32)
     model.eval()
-    return model, transformers.AutoTokenizer.from_pretrained(MODEL_DIR)
+
+    greedy = []
+    with torch.inference_mode():
+        for messages in CONVERSATIONS:
+            ids = prompt_ids(our_tok, messages)
+            input_ids = torch.tensor([ids])
+            out = model.generate(
+                input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                max_new_tokens=NEW_TOKENS,
+                # Override generation_config.json, which enables sampling.
+                do_sample=False, temperature=None, top_p=None, top_k=None,
+            )
+            greedy.append(out[0, len(ids):].tolist())
+
+        logit_ids = prompt_ids(our_tok, CONVERSATIONS[0]) + our_tok.encode(LOGITS_SUFFIX)
+        # .clone(): keep only the logits, not a view into memory owned by the model's outputs.
+        logits = model(input_ids=torch.tensor([logit_ids])).logits[0].clone()
+
+    del model
+    gc.collect()   # release the ~2.4 GB before our model is loaded
+    return {"greedy": greedy, "logit_ids": logit_ids, "logits": logits}
+
+
+@pytest.fixture(scope="module")
+def our_model(reference):
+    # Depending on `reference` forces pytest to build (and free) the HF side first.
+    return load_qwen3(MODEL_DIR)
 
 
 @pytest.mark.parametrize("thinking", [True, False])
 @pytest.mark.parametrize("messages", CONVERSATIONS)
-def test_chat_template_and_tokens_match(ours, reference, messages, thinking):
-    _, our_tok = ours
-    _, hf_tok = reference
+def test_chat_template_and_tokens_match(our_tok, hf_tok, messages, thinking):
     our_text = our_tok.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=thinking)
     hf_text = hf_tok.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True, enable_thinking=thinking
@@ -1198,26 +1241,12 @@ def test_chat_template_and_tokens_match(ours, reference, messages, thinking):
     assert our_tok.encode(our_text) == hf_tok.encode(hf_text, add_special_tokens=False)
 
 
-@pytest.mark.parametrize("messages", CONVERSATIONS)
-def test_greedy_generation_is_token_identical(ours, reference, messages):
-    our_model, our_tok = ours
-    hf_model, _ = reference
-    # Thinking off keeps answers short; parity is about the forward pass, not the mode.
-    prompt_ids = our_tok.encode(our_tok.apply_chat_template(messages, enable_thinking=False))
+@pytest.mark.parametrize("case", range(len(CONVERSATIONS)))
+def test_greedy_generation_is_token_identical(reference, our_model, our_tok, case):
+    ids = prompt_ids(our_tok, CONVERSATIONS[case])
     eos = load_generation_defaults(MODEL_DIR).eos_token_ids
-
-    our_ids = generate(our_model, prompt_ids, SamplingParams(max_new_tokens=NEW_TOKENS, temperature=0.0), eos)
-
-    input_ids = torch.tensor([prompt_ids])
-    with torch.inference_mode():
-        hf_out = hf_model.generate(
-            input_ids,
-            attention_mask=torch.ones_like(input_ids),
-            max_new_tokens=NEW_TOKENS,
-            # Override generation_config.json, which enables sampling.
-            do_sample=False, temperature=None, top_p=None, top_k=None,
-        )
-    hf_ids = hf_out[0, len(prompt_ids):].tolist()
+    our_ids = generate(our_model, ids, SamplingParams(max_new_tokens=NEW_TOKENS, temperature=0.0), eos)
+    hf_ids = reference["greedy"][case]
 
     first_diff = next((i for i, (a, b) in enumerate(zip(our_ids, hf_ids)) if a != b), None)
     assert our_ids == hf_ids, (
@@ -1226,18 +1255,12 @@ def test_greedy_generation_is_token_identical(ours, reference, messages):
     )
 
 
-def test_all_position_logits_match(ours, reference):
-    our_model, our_tok = ours
-    hf_model, _ = reference
-    prompt = our_tok.apply_chat_template(CONVERSATIONS[0], enable_thinking=False)
-    ids = our_tok.encode(prompt) + our_tok.encode("The sky looks blue because")
-
+def test_all_position_logits_match(reference, our_model):
+    ids = reference["logit_ids"]
     cache = ContiguousKVCache(our_model.cfg, len(ids))
     our_logits = our_model.forward(torch.tensor(ids), torch.arange(len(ids)), cache, all_logits=True)
-    with torch.inference_mode():
-        hf_logits = hf_model(input_ids=torch.tensor([ids])).logits[0]
 
-    err = (our_logits - hf_logits).abs()
+    err = (our_logits - reference["logits"]).abs()
     worst_pos = int(err.max(dim=-1).values.argmax())
     assert err.max().item() < 1e-3, f"max |logit diff| = {err.max().item():.2e} at position {worst_pos}"
 ```
@@ -1248,9 +1271,9 @@ def test_all_position_logits_match(ours, reference):
 pytest tests/test_parity_qwen3.py -v
 ```
 
-It needs about 6 GB of RAM (two fp32 copies of the model plus activations) and a few minutes.
+Peak memory is about 3–3.5 GB (one fp32 model plus activations). It takes a few minutes, mostly HF's three 128-token greedy generations at ~5 tok/s.
 
-**If it fails, debug in this order:** template test → logit test (find the worst position; then compare `hf_model(..., output_hidden_states=True).hidden_states[i]` with your hidden state after layer `i` to find the first bad layer) → generation test. The usual culprits:
+**If it fails, debug in this order:** template test → logit test (find the worst position; then load HF yourself and compare `model(..., output_hidden_states=True).hidden_states[i]` with your hidden state after layer `i` to find the first bad layer) → generation test. The usual culprits:
 - QK-norm missing or applied after RoPE.
 - RoPE layout or angle dtype.
 - `repeat` vs `repeat_interleave`.
@@ -1260,38 +1283,52 @@ It needs about 6 GB of RAM (two fp32 copies of the model plus activations) and a
 ### Check yourself
 - Why can generation match while logits fail the tolerance? Why can logits pass while generation fails?
 - Why compare against HF at fp32 and not bf16?
+- The reference inputs come from *our* tokenizer. Why doesn't that weaken the test?
 
 ---
 
 ## Brick 1.9: Benchmark against the baseline
 
 ### Why this brick exists
-Close the loop with Phase 0: same harness, same settings, so the numbers compare directly.
+Close the loop with Phase 0: same harness, same 4 threads, so the numbers compare directly with `docs/BENCHMARKS_AND_ANALYSIS.md`.
 
-### Theory: what to expect, and why
+### Theory: what to expect on your machine, and why
 
-Your engine and HF both spend most of decode time in the same PyTorch matmuls, reading the same 2.4 GB of fp32 weights. Expect **similar decode tok/s**, both below the fp32 roofline ceiling (~17 tok/s at 40 GB/s). Differences come from:
+Your Phase 0 numbers for fp32 decode:
+- **HF: 5.59 tok/s** at short context, which is 13.3 GB/s of weight traffic.
+- **PyTorch GEMV ceiling: ~7.5 tok/s** (18 GB/s ÷ 2.38 GB per token).
 
-- **Python and dispatch overhead.** One decode step runs about 28 layers × ~19 PyTorch ops ≈ 530 op calls. At roughly 5–20 µs of framework overhead each, that's 3–10 ms per token that isn't memory traffic. At ~60 ms/token in fp32 it's minor. At int4 speeds (~8 ms/token) it would dominate. Remember this for Phase 6.
-- **The GQA `repeat_interleave` copy** we do and HF may avoid.
+Your engine runs the same PyTorch matmuls on the same 2.38 GB of fp32 weights, so expect **5–7 tok/s**: about HF's speed, possibly a bit better, and below 7.5. Things that move it:
+
+- **Python and dispatch overhead.** One decode step runs about 28 layers × ~19 PyTorch ops ≈ 530 op calls. At roughly 5–20 µs of framework overhead each, that's 3–10 ms per token. Next to ~180 ms per token in fp32 it's noise. At int4 speeds (~20 ms per token) it would be a quarter of the time, so remember this for Phase 6.
 - **Abstraction layers** HF has (hooks, cache classes, generation-config checks) that we don't.
-- **At long context, attention itself:** every step reads ~224 KB × context of KV cache, so TPOT at 4,096 should be visibly higher than at 128, for both engines.
+- **At long context, the GQA expansion: a prediction to test.** `repeat_interleave` *copies* the cached K and V from 8 heads to 16 every step. At 4,096 tokens that's `[4096, 8, 128]` fp32 = 16 MB each for K and V, expanded to 32 MB each, in every one of 28 layers: roughly **1.8 GB of extra copying per token**, more than the model's weights. So predict that your TPOT at 4,096 will be **worse than HF's 2.15 tok/s**, then measure it.
 
-This is your first real data point for the write-up: "a from-scratch engine is about as fast as HF; neither is near the ceiling; here is why".
+**The experiment (do it after measuring).** PyTorch's SDPA can share KV heads without copying. Replace step 5 of `Attention.__call__` (the two `repeat_interleave` lines) and pass `enable_gqa=True` to SDPA:
+
+```python
+        out = F.scaled_dot_product_attention(
+            q.transpose(0, 1), k_all.transpose(0, 1), v_all.transpose(0, 1),
+            is_causal=T > 1,
+            enable_gqa=True,   # 16 query heads read the 8 KV heads directly, no copy
+        )
+```
+
+Re-run the parity test (it must still pass), then the benchmark. Record both numbers in the results doc. That before/after, explained in bytes, is exactly the kind of evidence the write-up needs. Keep whichever version wins, but understand why.
 
 ### Code: `bench/bench_omniserve_decoder.py`
 
 ```python
 """OmniServe decode speed, measured with the same harness as the HF baseline.
 
-Usage (from bench/):
-    python bench_omniserve_decoder.py --model ../models/qwen3-0.6b --threads 8
+Usage (from the repo root):
+    python -m bench.bench_omniserve_decoder --model ./models/qwen3-0.6b --threads 4
 """
 import argparse
 
 import torch
 
-from common import peak_rss_mb, save_results, time_decode
+from bench.common_timing import peak_rss_mb, save_results, time_decode
 from omniserve.kv_cache import ContiguousKVCache
 from omniserve.models.qwen3 import load_qwen3
 
@@ -1314,9 +1351,10 @@ class OmniRunner:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True)
-    p.add_argument("--threads", type=int, default=torch.get_num_threads())
+    p.add_argument("--threads", type=int, required=True, help="use the same count as Phase 0 (4)")
     p.add_argument("--prompt-lens", type=int, nargs="+", default=[128, 512, 1024, 4096])
     p.add_argument("--new-tokens", type=int, default=64)
+    p.add_argument("--tag", default="", help="suffix for the result file, e.g. 'gqa' for the experiment")
     args = p.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -1329,7 +1367,8 @@ def main() -> None:
         print(row)
         rows.append(row)
 
-    save_results(f"omniserve_decoder_float32_t{args.threads}", {
+    suffix = f"_{args.tag}" if args.tag else ""
+    save_results(f"omniserve_decoder_float32_t{args.threads}{suffix}", {
         "engine": "omniserve-phase1",
         "dtype": "float32",
         "threads": args.threads,
@@ -1345,15 +1384,21 @@ if __name__ == "__main__":
 ### Run it
 
 ```powershell
-cd bench; python bench_omniserve_decoder.py --model ../models/qwen3-0.6b; cd ..
+python -m bench.bench_omniserve_decoder --model ./models/qwen3-0.6b --threads 4
 ```
 
-Add a row to `docs/BENCHMARKS_AND_ANALYSIS.md` next to the HF and llama.cpp baselines. Write three sentences explaining the gap to the roofline ceiling, and the TPOT growth from 128 to 4,096 context. Don't fix anything yet; Phase 6 is where you profile.
+After the `enable_gqa` change:
+
+```powershell
+python -m bench.bench_omniserve_decoder --model ./models/qwen3-0.6b --threads 4 --tag gqa
+```
+
+Add the rows to section 3 of `docs/BENCHMARKS_AND_ANALYSIS.md`, then write three sentences: the gap to the 7.5 tok/s ceiling, the long-context slowdown compared with HF, and what the GQA experiment showed. Don't optimise anything else yet; Phase 6 is where you profile.
 
 ### Check yourself
-- Your decode is 12 tok/s and the fp32 ceiling is 17. Where could the missing 30% be going? Name two candidates you could check with a profiler.
-- Using the KV numbers, predict how much slower TPOT at 4,096 context should be than at 128. Does your measurement agree?
-- Why does TTFT at 1,024 tokens not take 8× as long as at 128 tokens? Or does it, on your machine?
+- Your decode is 5 tok/s and the PyTorch-GEMV ceiling is 7.5. Where could the missing third be going? Name two candidates you could check with a profiler.
+- Compute how many bytes `repeat_interleave` copies per decode step at 1,024 tokens of context. At what context length does that copy exceed the weight traffic?
+- HF's TTFT went from 1.1 s at 128 tokens to 52 s at 4,096: 47× slower for 32× more tokens. Which part of the model grows faster than linearly?
 
 ---
 
